@@ -1,23 +1,67 @@
 #include "JSONHolder.hpp"
 
+#include <json/json.h>
+
 namespace {
     [[nodiscard]]
-    std::string ascii_lowercase(const std::string_view str) noexcept {
-        constexpr unsigned char diff = 'a' - 'A';
-        std::string result(str);
-        std::ranges::transform(result, result.begin(), [](unsigned char chr) {
-            return chr >= 'A' && chr <= 'Z' ?
-            static_cast<char>(chr + diff) :
-            static_cast<char>(chr);
-        });
-        return result;
+    inline constexpr std::string json_type_to_string(const Json::ValueType type) noexcept {
+        switch (type) {
+            case Json::ValueType::arrayValue: return "Array";
+            case Json::ValueType::intValue: return "Int";
+            case Json::ValueType::booleanValue: return "Bool";
+            case Json::ValueType::nullValue: return "Null";
+            case Json::ValueType::objectValue: return "Object";
+            case Json::ValueType::realValue: return "Float";
+            case Json::ValueType::stringValue: return "String";
+            case Json::ValueType::uintValue: return "Unsigned Int";
+            default: std::unreachable();
+        }
+    }
+
+    [[nodiscard]]
+    char chr_to_ascii_lower(const char chr) noexcept {
+        constexpr char diff = 'a' - 'A';
+        if (chr <= 'Z' && chr >= 'A') {
+            return chr + diff;
+        }
+        return chr;
+    }
+
+    [[nodiscard]]
+    std::string str_to_ascii_lower(const std::string_view str) {
+        std::string res{};
+        res.reserve(str.size());
+        std::ranges::transform(str, res.begin(), chr_to_ascii_lower);
+        return res;
+    }
+
+    [[nodiscard]] bool is_json(const std::filesystem::path& file) noexcept {
+        const std::string ext = str_to_ascii_lower(file.extension().string());
+        return ext == ".json";
+    }
+
+    [[nodiscard]]
+    bool strings_ascii_lowercase_equal(const std::string_view str1, const std::string_view str2) noexcept {
+        const auto size = str1.size();
+        if (size != str2.size()) {
+            return false;
+        }
+        // std::ranges::views::zip always tries to find a lower bound, so this generates less assembly.
+        // I wonder if that's intentional, since the bound checking is handled above.
+        for (size_t i = 0u; i < size; ++i) {
+            if (chr_to_ascii_lower(str1[i]) != chr_to_ascii_lower(str2[i])) {
+                return false;
+            }
+        }
+        return true;
     }
 }
 
-namespace Settings::JSON
-{
-    bool JSONHolder::Preload() {
+namespace Settings::JSON {
+    bool JSONHolder::Preload() noexcept {
         std::string jsonFolder = fmt::format(R"(.\Data\SKSE\Plugins\{})"sv, Plugin::NAME);
+        jsonFolder = str_to_ascii_lower(jsonFolder); // potentially support case-sensitive lookups
+
         REX::INFO("  - Settings folder: {}."sv, jsonFolder);
         if (!std::filesystem::exists(jsonFolder) ||
             !std::filesystem::is_directory(jsonFolder)) {
@@ -34,12 +78,13 @@ namespace Settings::JSON
 
         for (const auto& it : std::filesystem::directory_iterator(jsonFolder)) {
             const auto& path = it.path();
-            std::string name = path.string().substr(trimFrom);
             if (!it.is_regular_file()) {
+                std::string name = path.string().substr(trimFrom);
                 REX::WARN("    >Discarding {} - not a file."sv, name);
                 continue;
             }
-            if (ascii_lowercase(path.extension().string()) != ".json") {
+            if (!is_json(path)) {
+                std::string name = path.string().substr(trimFrom);
                 REX::WARN("    >Discarding {} - not a json file.", name);
                 continue;
             }
@@ -52,153 +97,22 @@ namespace Settings::JSON
         }
 
         std::ranges::sort(paths);
-        bool success = true;
         const auto fileCount = paths.size();
         REX::INFO("  - Found {} configuration files", fileCount);
+
         for (const auto& path : paths) {
             std::string name = path.string().substr(trimFrom);
             REX::INFO("    >Pre-processing {}..."sv, name);
-            PreProcess(path, name);
-            if (status.HasError()) {
-                status.LogError();
-                success = false;
-            }
+            PreprocessConfig(path);
         }
-#ifndef NDEBUG
-        Json::StreamWriterBuilder writer;
-        writer["indentation"] = "  ";
 
-        const auto debugDir =
-            std::filesystem::path(fmt::format(R"(.\Data\SKSE\Plugins\{}\Debug)"sv, Plugin::NAME));
-        if (std::filesystem::is_directory(debugDir)) {
-            std::filesystem::remove_all(debugDir);
-        }
-        std::filesystem::create_directories(debugDir);
-
-        for (const auto& [name, config] : _configs) {
-            const auto outputPath = debugDir / name;
-
-            std::ofstream file(outputPath, std::ios::out | std::ios::trunc);
-            if (!file.is_open()) {
-                REX::WARN("Failed to open debug JSON output: {}", outputPath.string());
-                continue;
-            }
-
-            const auto json = Json::writeString(writer, config);
-            file << json << '\n';
-
-            if (!file) {
-                REX::WARN("Failed to write debug JSON output: {}", outputPath.string());
-            }
-        }
-#endif
-        return success;
+        return std::ranges::none_of(_configsStatuses, 
+            [](const auto& pair) { return pair.second.HasError(); }
+        );
     }
 
-    void JSONHolder::PreProcess(const std::filesystem::path& path, const std::string& name) {
-        status = PreProcessStatus();
-        Json::CharReaderBuilder builder;
-        builder["collectComments"] = false;
-
-        try {
-            std::ifstream raw(path);
-            if (!raw.is_open()) {
-                status.opened = false;
-                return;
-            }
-
-            Json::Value val{};
-            std::string errs{};
-            if (!Json::parseFromStream(builder, raw, &val, &errs)) {
-                status.jsonParseErrors = errs;
-                return;
-            }
-
-            std::string pathAsString = "Root";
-            pathAsString.reserve(256u);
-            const auto trimTo = pathAsString.size();
-            if (val.isObject()) {
-                ProcessObject(val, pathAsString);
-            }
-            else if (val.isArray()) {
-                auto elements = std::views::iota(Json::ArrayIndex{0u}, val.size()) |
-                    std::views::filter([&](const Json::ArrayIndex i) { return val[i].isObject(); });
-                std::ranges::for_each(elements, [&](const Json::ArrayIndex i) {
-                    pathAsString += "[" + std::to_string(i) + "]";
-                    ProcessObject(val[i], pathAsString);
-                    pathAsString.resize(trimTo);
-                });
-            }
-            // It's fine to store "failed" configs, since loading stops if a config cannot be pre-processed.
-            _configs[name] = std::move(val);
-        }
-        catch (const Json::Exception& e) {
-            status.exception = std::string(e.what());
-            return;
-        }
-        catch (const std::exception& e) {
-            status.exception = std::string(e.what());
-            return;
-        }
-        catch (...) {
-            status.exception = "Unhandled unknown exception."sv;
-            return;
-        }
-    }
-
-    void JSONHolder::ProcessObject(Json::Value& obj, std::string& path) noexcept {
-        assert(obj.isObject());
-        const auto keys = obj.getMemberNames();
-        const auto trimTo = path.size();
-        std::unordered_map<std::string, std::string> mappings{};
-        for (const auto& key : keys) {
-            path += " -> " + key;
-            const auto lower = ascii_lowercase(key);
-            if (mappings.contains(lower)) {
-                status.multipleKeyDefinitions.emplace_back(path);
-                path.resize(trimTo);
-                continue;
-            }
-            mappings[lower] = key;
-
-            auto& val = obj[key];
-            if (val.isObject()) {
-                ProcessObject(val, path);
-            }
-            else if (val.isArray()) {
-                const auto arrayTrim = path.size();
-                auto elements = std::views::iota(Json::ArrayIndex{0u}, val.size()) |
-                    std::views::filter([&](const Json::ArrayIndex i) { return val[i].isObject(); });
-                std::ranges::for_each(elements, [&](const Json::ArrayIndex i) {
-                    path += "[" + std::to_string(i) + "]";
-                    ProcessObject(val[i], path);
-                    path.resize(arrayTrim);
-                });
-            }
-            path.resize(trimTo);
-        }
-        NormalizeKeys(obj, mappings);
-    }
-
-    void JSONHolder::NormalizeKeys(Json::Value &json,
-        const std::unordered_map<std::string, std::string> &mappings)
-    {
-        assert(json.isObject());
-        for (const auto& [to, from] : mappings) {
-            if (from == to || json.isMember(to)) {
-                continue;
-            }
-            auto val = std::move(json[from]);
-            json.removeMember(from);
-            json[to] = std::move(val);
-        }
-    }
-
-    bool JSONHolder::PreProcessStatus::HasError() const noexcept {
-        return !opened ||
-            !exception.empty() ||
-                !jsonParseErrors.empty() ||
-                    !multipleKeyDefinitions.empty();
+    void JSONHolder::PreprocessConfig(const std::filesystem::path &path) noexcept {
+        (void)path;
     }
 
     void JSONHolder::PreProcessStatus::LogError() const noexcept {
@@ -215,5 +129,12 @@ namespace Settings::JSON
                 REX::WARN("        >{}"sv, key);
             }
         }
+    }
+
+    [[nodiscard]] bool JSONHolder::PreProcessStatus::HasError() const noexcept {
+        return !opened ||
+            !exception.empty() ||
+                !jsonParseErrors.empty() ||
+                    !multipleKeyDefinitions.empty();
     }
 }
