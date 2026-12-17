@@ -1,5 +1,6 @@
 #include "Tweaks.hpp"
 
+#include "Common/FormUtils.hpp"
 #include "Conditions/Conditions.hpp"
 #include "RE/Offset.h"
 #include "Settings/Settings.hpp"
@@ -283,7 +284,83 @@ namespace Hooks::Tweaks {
         }
     }
 
+	void ApplySheathPatch(const FormUtils::ParsedString& data) noexcept {
+		namespace MO = Settings::ModObjects;
+		
+		static auto* dispelKwd = MO::GetObject<RE::BGSKeyword>(MO::DISPEL_KEYWORD);
+		if (!dispelKwd) {
+			return;
+		}
+
+		auto parseRes = FormUtils::get_form_from_parsed_string<RE::SpellItem>(data);
+		if (!parseRes) {
+			switch (parseRes.error()) {
+				case FormUtils::FailureReason::WrongFormType:
+					break;
+				case FormUtils::FailureReason::PluginNotLoaded:
+				case FormUtils::FailureReason::PO3TweaksMissing:
+					return;
+				default:
+					REX::WARN("      >Encountered error {} while trying to parse {}"sv, 
+						FormUtils::failure_to_string(parseRes.error()), 
+						data.format()
+					);
+					return;
+			}
+
+			auto effectRes = FormUtils::get_form_from_parsed_string<RE::EffectSetting>(data);
+			if (!effectRes) {
+				switch (effectRes.error()) {
+				case FormUtils::FailureReason::WrongFormType:
+					REX::WARN("      >{} is neither a spell, nor an effect."sv, 
+						data.format()
+					);
+					return;
+				default:
+					REX::WARN("      >Encountered error {} while trying to parse {}"sv, 
+						FormUtils::failure_to_string(effectRes.error()), 
+						data.format());
+					return;
+				}
+			}
+			auto* effect = effectRes.value();
+			if (!effect || effect->HasKeyword(dispelKwd)) {
+				return;
+			}
+			effect->AddKeyword(dispelKwd);
+		}
+
+		auto* spell = parseRes.value();
+		if (!spell || spell->HasKeyword(dispelKwd)) {
+			return;
+		}
+		spell->AddKeyword(dispelKwd);
+	}
+
     bool SheathePatch::PostLoad() {
+		REX::INFO("    Reading Sheath configs..."sv);
+		const auto* json = Settings::JSON::JSONHolder::GetSingleton();
+		if (!json) {
+			REX::CRITICAL("      >Failed to get internal JSON holder!"sv);
+			return false;
+		}
+
+		const auto& configs = json->GetRawDispelConfigs();
+		if (configs.empty()) {
+			REX::INFO("      >No configs."sv);
+			return true;
+		}
+
+		for (const auto& config : configs) {
+			const auto& data = config._data;
+			if (data.empty()) {
+				continue;
+			}
+
+			for (const auto& entry : data) {
+				ApplySheathPatch(entry);
+			}
+		}
         return true;
     }
 
@@ -328,8 +405,10 @@ namespace Hooks::Tweaks {
 				continue;
 			}
 			const auto* base = ame->GetBaseObject();
-			const bool hasKwd = base ? base->HasKeyword(dispelKwd) : false;
-			if (!hasKwd) {
+			const auto* spell = ame->spell;
+			const bool baseHasKwd = base ? base->HasKeyword(dispelKwd) : false;
+			const bool spellHasKwd = spell ? spell->HasKeyword(dispelKwd) : false;
+			if (!baseHasKwd && !spellHasKwd) {
 				continue;
 			}
 			ame->Dispel(false);
