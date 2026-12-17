@@ -214,16 +214,30 @@ namespace FormUtils
         return res;
     }
 
-    template <typename T>
+    struct ParsedString {
+        RE::FormID _id{0u};
+        std::string _mod{};
+        std::string _edid{};
+
+        std::string format() const noexcept {
+            if (!_edid.empty()) {
+                return _edid;
+            }
+            return fmt::format("{}|{:08X}", _mod, _id);
+        }
+    };
+
     [[nodiscard]]
-    std::expected<T*, FailureReason> get_form_from_string(std::string_view str) noexcept {
+    inline std::expected<ParsedString, FailureReason> get_parsed_string(const std::string_view str) noexcept {
         if (str.empty()) {
             return std::unexpected(FailureReason::MalformedString);
         }
 
         const auto delimiter = std::ranges::find(str, '|');
         if (delimiter == str.end()) {
-            return get_form_from_edid<T>(str);
+            ParsedString res{};
+            res._edid = str;
+            return res;
         }
 
         const auto split = static_cast<size_t>(delimiter - str.begin());
@@ -242,18 +256,31 @@ namespace FormUtils
             return std::unexpected(FailureReason::NoFormID);
         }
 
+        ParsedString res{};
+        res._mod = nameFirst ? first : second;
+        res._id = parsedNum.value();
+        return res;
+    }
+
+    template <typename T>
+    [[nodiscard]]
+    std::expected<T*, FailureReason> get_form_from_parsed_string(const ParsedString& data) noexcept {
+        if (!data._edid.empty()) {
+            return get_form_from_edid<T>(data._edid);
+        }
+
         auto* dh = RE::TESDataHandler::GetSingleton();
         if (!dh) {
             return std::unexpected(FailureReason::GenericFailure); 
         }
 
-        const auto modName = nameFirst ? first : second;
+        const auto modName = data._mod;
         auto* mod = dh->LookupModByName(modName);
         if (!mod) {
             return std::unexpected(FailureReason::PluginNotLoaded);
         }
 
-        auto* form = dh->LookupForm(parsedNum.value(), modName);
+        auto* form = dh->LookupForm(data._id, modName);
         if (!form) {
             return std::unexpected(FailureReason::FormNotInPlugin);
         }
@@ -263,6 +290,16 @@ namespace FormUtils
             return std::unexpected(FailureReason::WrongFormType);
         }
         return cast;
+    }
+
+    template <typename T>
+    [[nodiscard]]
+    std::expected<T*, FailureReason> get_form_from_string(std::string_view str) noexcept {
+        auto parseResult = get_parsed_string(str);
+        if (!parseResult) {
+            return parseResult;
+        }
+        return get_form_from_parsed_string<T>(parseResult.value());
     }
 
     template <typename T>
